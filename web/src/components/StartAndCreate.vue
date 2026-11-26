@@ -18,8 +18,15 @@
       <!-- 左侧：已有存档 -->
       <section class="card panel">
         <div class="panel-head">
-          <h2>续前世因缘（服务端存档）</h2>
-          <button class="btn sm" @click="store.refreshSaves()">刷新</button>
+          <h2>续前世因缘（{{ store.storageMode === 'local' ? '浏览器本地存档' : '服务端存档' }}）</h2>
+          <div class="head-btns">
+            <button class="btn sm" @click="triggerImport">导入</button>
+            <button class="btn sm" @click="store.refreshSaves()">刷新</button>
+            <input ref="fileInput" type="file" accept=".json,application/json" style="display: none" @change="onImportFile" />
+          </div>
+        </div>
+        <div v-if="store.storageMode === 'local'" class="storage-tip">
+          存档自动保存在当前浏览器本地（IndexedDB），支持随时导出 JSON 备份或跨设备导入。
         </div>
         <div v-if="store.savesList.length === 0" class="empty-box">
           暂无存档，请在右侧创建新道友踏入仙途。
@@ -37,7 +44,10 @@
                 <span>{{ formatTime(s.updated_at) }}</span>
               </div>
             </div>
-            <button class="btn sm danger" title="删除存档" @click="confirmDelete(s.id, s.name)">删除</button>
+            <div class="save-ops">
+              <button class="btn sm" title="导出 JSON 备份" @click="store.exportSaveById(s.id)">导出</button>
+              <button class="btn sm danger" title="删除存档" @click="confirmDelete(s.id, s.name)">删除</button>
+            </div>
           </div>
         </div>
       </section>
@@ -140,12 +150,13 @@
 </template>
 
 <script setup lang="ts">
-import { computed, reactive } from 'vue';
+import { computed, reactive, ref } from 'vue';
 import { ORIGINS, SPIRIT_ROOTS, TALENTS } from '@/data/origins';
 import { useGameStore } from '@/stores/gameStore';
 import type { SixSi, SixSiKey } from '@/types/game';
 
 const store = useGameStore();
+const fileInput = ref<HTMLInputElement | null>(null);
 const SIX_KEYS: SixSiKey[] = ['根骨', '灵性', '悟性', '气运', '魅力', '心性'];
 const TOTAL_POINTS = 38;
 
@@ -208,6 +219,19 @@ function confirmDelete(id: string, name: string) {
   if (window.confirm(`确定删除存档【${name}】吗？`)) {
     void store.removeSave(id);
   }
+}
+
+function triggerImport() {
+  fileInput.value?.click();
+}
+
+async function onImportFile(ev: Event) {
+  const input = ev.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = '';
+  if (!file) return;
+  const text = await file.text();
+  await store.importSaveFromText(text);
 }
 
 async function submitCreate() {
@@ -283,6 +307,24 @@ async function submitCreate() {
   font-size: 16px;
   color: var(--gold);
   letter-spacing: 0.08em;
+}
+.head-btns {
+  display: flex;
+  gap: 6px;
+}
+.storage-tip {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px dashed var(--border-strong);
+  background: var(--bg-inset);
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.save-ops {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
 }
 .empty-box {
   padding: 26px 12px;

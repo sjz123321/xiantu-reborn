@@ -6,6 +6,11 @@
         <button class="btn sm" @click="$emit('close')">关闭</button>
       </div>
 
+      <div v-if="store.storageMode === 'local'" class="static-notice">
+        <strong>当前为纯前端静态模式（如 GitHub Pages）</strong>：所有存档与 API Key 均仅保存在当前浏览器本地，不会上传服务器。
+        可直接勾选下方「极速无 AI 模式」免配置畅玩；若需开启 AI 小说文笔，可填写支持浏览器直连（CORS）的云端接口（如 DeepSeek / OpenAI / Gemini / OpenRouter）或已设置 <code>OLLAMA_ORIGINS=*</code> 的本机 Ollama。
+      </div>
+
       <div class="preset-row">
         <button class="btn sm" @click="applyPreset('ollama')">本机 Ollama (8B)</button>
         <button class="btn sm" @click="applyPreset('deepseek')">DeepSeek 云端</button>
@@ -187,6 +192,22 @@ async function save() {
   padding-bottom: 10px;
 }
 .modal-head h3 { margin: 0; color: var(--gold); }
+.static-notice {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(var(--gold-rgb), 0.35);
+  background: rgba(var(--gold-rgb), 0.08);
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.55;
+}
+.static-notice strong { color: var(--gold); }
+.static-notice code {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-inset);
+  color: var(--text);
+}
 .preset-row { display: flex; flex-wrap: wrap; gap: 6px; }
 .form-grid {
   display: grid;

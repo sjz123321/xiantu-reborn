@@ -11,12 +11,16 @@ import { narrateTurn } from '@/services/llmService';
 import {
   DEFAULT_LLM_CONFIG,
   deleteSave,
+  getStorageMode,
   listSaves,
   loadLlmConfig,
   loadSave,
+  parseImportedSave,
   persistSave,
   saveLlmConfig,
+  serializeSaveForExport,
   type SaveSummary,
+  type StorageMode,
 } from '@/services/storageService';
 import type { ActionChoice, LlmConfig, SaveState, TurnRecord } from '@/types/game';
 
@@ -25,6 +29,7 @@ export type ActivePanel = 'story' | 'map' | 'sect' | 'combat' | 'market' | 'auct
 export const useGameStore = defineStore('game', () => {
   const save = ref<SaveState | null>(null);
   const savesList = ref<SaveSummary[]>([]);
+  const storageMode = ref<StorageMode>('local');
   const llmConfig = ref<LlmConfig>({ ...DEFAULT_LLM_CONFIG });
   const activePanel = ref<ActivePanel>('story');
   const showSettings = ref(false);
@@ -60,6 +65,7 @@ export const useGameStore = defineStore('game', () => {
 
   async function init() {
     applyTheme(theme.value);
+    storageMode.value = await getStorageMode();
     llmConfig.value = await loadLlmConfig();
     await refreshSaves();
   }
@@ -100,6 +106,41 @@ export const useGameStore = defineStore('game', () => {
     if (save.value?.id === id) save.value = null;
     await refreshSaves();
     showToast('存档已删除', 'info');
+  }
+
+  async function exportSaveById(id?: string) {
+    try {
+      const target = id ? await loadSave(id) : save.value;
+      if (!target) {
+        showToast('暂无可导出的存档', 'danger');
+        return;
+      }
+      const json = serializeSaveForExport(target);
+      const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const safeName = (target.character?.name || 'xiantu').replace(/[\\/:*?"<>|]/g, '_');
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `xiantu-${safeName}-turn${target.turn || 0}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      showToast(`已导出存档【${target.character.name}】`, 'success');
+    } catch (e) {
+      showToast(`导出失败：${e instanceof Error ? e.message : String(e)}`, 'danger');
+    }
+  }
+
+  async function importSaveFromText(rawText: string) {
+    try {
+      const imported = parseImportedSave(rawText);
+      await persistSave(imported);
+      await refreshSaves();
+      showToast(`已导入存档【${imported.character.name}】`, 'success');
+    } catch (e) {
+      showToast(`导入失败：${e instanceof Error ? e.message : String(e)}`, 'danger');
+    }
   }
 
   function returnToTitle() {
@@ -434,6 +475,7 @@ export const useGameStore = defineStore('game', () => {
   return {
     save,
     savesList,
+    storageMode,
     llmConfig,
     activePanel,
     showSettings,
@@ -450,6 +492,8 @@ export const useGameStore = defineStore('game', () => {
     startNewGame,
     openSave,
     removeSave,
+    exportSaveById,
+    importSaveFromText,
     returnToTitle,
     abortNarration,
     performAction,

@@ -32,6 +32,7 @@
 
         <div class="top-right">
           <button class="btn sm" @click="store.showSettings = true">API设置</button>
+          <button class="btn sm" title="导出当前存档为 JSON 文件" @click="store.exportSaveById()">导出</button>
           <button class="btn sm" @click="store.applyTheme(store.theme === 'dark' ? 'light' : 'dark')">
             {{ store.theme === 'dark' ? '浅色' : '暗色' }}
           </button>

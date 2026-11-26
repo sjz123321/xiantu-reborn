@@ -1,6 +1,7 @@
 import { formatRealmLabel } from '@/data/realms';
 import { getWorldNode } from '@/data/world';
 import { formatGameTime } from '@/engine/stateUtils';
+import { detectStorageMode } from '@/services/runtimeEnv';
 import type { JudgementCard, LlmConfig, SaveState } from '@/types/game';
 
 export interface NarrateRequest {
@@ -14,13 +15,15 @@ export interface NarrateRequest {
   signal?: AbortSignal;
 }
 
+type ChatMessage = { role: 'system' | 'user'; content: string };
+
 const STYLE_HINTS: Record<LlmConfig['narrativeStyle'], string> = {
   classic: '古典仙侠小说笔法，画面感强、有具体动作细节、环境意境与生动人物对话，280-460字，分3-4个自然段。',
   fast: '节奏明快的爽文修仙笔法，动作干脆、招式凌厉、收获与突破反馈极具爽感，240-380字，分3个自然段。',
   poetic: '空灵古风诗意笔法，注重山水灵气意境、剑意丹香与人物微妙神态，300-480字，分3-4个自然段。',
 };
 
-function buildNarratorMessages(req: NarrateRequest): Array<{ role: 'system' | 'user'; content: string }> {
+function buildNarratorMessages(req: NarrateRequest): ChatMessage[] {
   const { state, playerInput, actionTag, engineFact, judgement, config } = req;
   const char = state.character;
   const node = getWorldNode(state.locationId);
@@ -84,16 +87,337 @@ function cleanProse(raw: string): string {
     .trim();
 }
 
-function isLocalDirectCandidate(config: LlmConfig): boolean {
-  const u = (config.baseUrl || '').toLowerCase();
-  return config.provider === 'ollama' || u.includes('127.0.0.1') || u.includes('localhost') || u.includes(':11434') || u.includes('192.168.');
-}
-
 function buildDirectOpenAIUrl(baseUrl: string): string {
   const clean = (baseUrl || 'http://127.0.0.1:11434').trim().replace(/\/+$/, '');
   if (clean.endsWith('/chat/completions')) return clean;
   if (clean.endsWith('/v1')) return `${clean}/chat/completions`;
   return `${clean}/v1/chat/completions`;
+}
+
+function formatBrowserFetchError(err: unknown, baseUrl: string): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  const lower = raw.toLowerCase();
+  if (lower.includes('failed to fetch') || lower.includes('networkerror') || lower.includes('load failed')) {
+    const isHttpsPage = typeof window !== 'undefined' && window.location.protocol === 'https:';
+    const isHttpTarget = /^http:\/\//i.test((baseUrl || '').trim());
+    const isLocalhost = /^http:\/\/(?:127\.0\.0\.1|localhost)(?::|\/|$)/i.test((baseUrl || '').trim());
+    if (isHttpsPage && isHttpTarget && !isLocalhost) {
+      return '浏览器禁止 HTTPS 页面直接访问局域网 HTTP 接口，请改用 HTTPS 云端 API、本机 127.0.0.1 Ollama，或开启极速无 AI 模式';
+    }
+    if (isLocalhost) {
+      return '无法直连本机 Ollama：请确认 Ollama 已启动并配置环境变量 OLLAMA_ORIGINS=* 允许浏览器跨域访问';
+    }
+    return '浏览器直连被拦截或网络不可达（常见于目标 API 未开启 CORS 或地址错误）';
+  }
+  return raw;
+}
+
+async function readErrorBody(resp: Response): Promise<string> {
+  try {
+    const txt = await resp.text();
+    if (!txt) return `HTTP ${resp.status}`;
+    try {
+      const parsed = JSON.parse(txt);
+      const msg = parsed?.error?.message || parsed?.error || parsed?.message;
+      if (msg) return `HTTP ${resp.status}: ${String(msg).slice(0, 200)}`;
+    } catch {
+      // plain text body
+    }
+    return `HTTP ${resp.status}: ${txt.slice(0, 180)}`;
+  } catch {
+    return `HTTP ${resp.status}`;
+  }
+}
+
+async function callDirectOpenAI(
+  config: LlmConfig,
+  messages: ChatMessage[],
+  maxTokens: number,
+  stream: boolean,
+  onChunk: (fullText: string) => void,
+  signal?: AbortSignal,
+): Promise<string> {
+  const url = buildDirectOpenAIUrl(config.baseUrl);
+  const body: Record<string, unknown> = {
+    model: config.model,
+    messages,
+    temperature: Math.min(config.temperature, 1.3),
+    max_tokens: Math.min(maxTokens || 900, 1400),
+    stream,
+  };
+
+  const uLower = (config.baseUrl || '').toLowerCase();
+  const isOllama = config.provider === 'ollama' || uLower.includes(':11434');
+  if (isOllama) {
+    body.temperature = Math.min(config.temperature, 0.85);
+    body.reasoning_effort = 'none';
+  } else if (config.enablePenalties) {
+    body.presence_penalty = config.presencePenalty;
+    body.frequency_penalty = config.frequencyPenalty;
+  }
+
+  let resp: Response;
+  try {
+    resp = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(config.apiKey ? { Authorization: `Bearer ${config.apiKey}` } : {}),
+      },
+      body: JSON.stringify(body),
+      signal,
+    });
+  } catch (err) {
+    throw new Error(formatBrowserFetchError(err, config.baseUrl));
+  }
+
+  if (!resp.ok) throw new Error(await readErrorBody(resp));
+
+  if (!stream || !resp.body) {
+    const data = await resp.json();
+    const cleaned = cleanProse(String(data?.choices?.[0]?.message?.content || ''));
+    if (cleaned) onChunk(cleaned);
+    return cleaned;
+  }
+
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  let acc = '';
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split('\n');
+    buffer = lines.pop() || '';
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('data:')) continue;
+      const jsonPart = trimmed.slice(5).trim();
+      if (!jsonPart || jsonPart === '[DONE]') continue;
+      try {
+        const ev = JSON.parse(jsonPart);
+        const delta = ev?.choices?.[0]?.delta?.content;
+        if (delta) {
+          acc += String(delta);
+          const cleaned = cleanProse(acc);
+          if (cleaned) onChunk(cleaned);
+        }
+      } catch {
+        // ignore partial chunk
+      }
+    }
+  }
+  return cleanProse(acc);
+}
+
+async function callDirectGemini(
+  config: LlmConfig,
+  messages: ChatMessage[],
+  maxTokens: number,
+  stream: boolean,
+  onChunk: (fullText: string) => void,
+  signal?: AbortSignal,
+): Promise<string> {
+  const base = (config.baseUrl || 'https://generativelanguage.googleapis.com').trim().replace(/\/+$/, '');
+  const model = encodeURIComponent(config.model || 'gemini-2.5-flash');
+  const key = encodeURIComponent(config.apiKey || '');
+  const action = stream ? 'streamGenerateContent?alt=sse&' : 'generateContent?';
+  const url = `${base}/v1beta/models/${model}:${action}key=${key}`;
+
+  const sysMsg = messages.find((m) => m.role === 'system')?.content || '';
+  const userParts = messages
+    .filter((m) => m.role !== 'system')
+    .map((m) => ({ role: 'user', parts: [{ text: m.content }] }));
+
+  const body: Record<string, unknown> = {
+    contents: userParts,
+    generationConfig: {
+      temperature: config.temperature,
+      maxOutputTokens: Math.min(maxTokens || 900, 1400),
+    },
+  };
+  if (sysMsg) {
+    body.systemInstruction = { parts: [{ text: sysMsg }] };
+  }
+
+  let resp: Response;
+  try {
+    resp = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      signal,
+    });
+  } catch (err) {
+    throw new Error(formatBrowserFetchError(err, config.baseUrl));
+  }
+
+  if (!resp.ok) throw new Error(await readErrorBody(resp));
+
+  if (!stream || !resp.body) {
+    const data = await resp.json();
+    const parts: Array<{ text?: string }> = data?.candidates?.[0]?.content?.parts || [];
+    const cleaned = cleanProse(parts.map((p) => p.text || '').join(''));
+    if (cleaned) onChunk(cleaned);
+    return cleaned;
+  }
+
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  let acc = '';
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split('\n');
+    buffer = lines.pop() || '';
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('data:')) continue;
+      const jsonPart = trimmed.slice(5).trim();
+      if (!jsonPart || jsonPart === '[DONE]') continue;
+      try {
+        const ev = JSON.parse(jsonPart);
+        const parts: Array<{ text?: string }> = ev?.candidates?.[0]?.content?.parts || [];
+        const piece = parts.map((p) => p.text || '').join('');
+        if (piece) {
+          acc += piece;
+          const cleaned = cleanProse(acc);
+          if (cleaned) onChunk(cleaned);
+        }
+      } catch {
+        // ignore partial chunk
+      }
+    }
+  }
+  return cleanProse(acc);
+}
+
+async function callDirectClaude(
+  config: LlmConfig,
+  messages: ChatMessage[],
+  maxTokens: number,
+  stream: boolean,
+  onChunk: (fullText: string) => void,
+  signal?: AbortSignal,
+): Promise<string> {
+  const base = (config.baseUrl || 'https://api.anthropic.com').trim().replace(/\/+$/, '');
+  const url = base.endsWith('/v1/messages') ? base : `${base}/v1/messages`;
+  const sysMsg = messages.find((m) => m.role === 'system')?.content || '';
+  const chatMessages = messages
+    .filter((m) => m.role !== 'system')
+    .map((m) => ({ role: m.role, content: m.content }));
+
+  const body: Record<string, unknown> = {
+    model: config.model,
+    max_tokens: Math.min(maxTokens || 900, 1400),
+    temperature: Math.min(config.temperature, 1.0),
+    stream,
+    messages: chatMessages,
+  };
+  if (sysMsg) body.system = sysMsg;
+
+  let resp: Response;
+  try {
+    resp = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': config.apiKey || '',
+        'anthropic-version': '2023-06-01',
+        'anthropic-dangerous-direct-browser-access': 'true',
+      },
+      body: JSON.stringify(body),
+      signal,
+    });
+  } catch (err) {
+    throw new Error(formatBrowserFetchError(err, config.baseUrl));
+  }
+
+  if (!resp.ok) throw new Error(await readErrorBody(resp));
+
+  if (!stream || !resp.body) {
+    const data = await resp.json();
+    const blocks: Array<{ text?: string }> = data?.content || [];
+    const cleaned = cleanProse(blocks.map((b) => b.text || '').join(''));
+    if (cleaned) onChunk(cleaned);
+    return cleaned;
+  }
+
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder('utf-8');
+  let buffer = '';
+  let acc = '';
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const lines = buffer.split('\n');
+    buffer = lines.pop() || '';
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('data:')) continue;
+      const jsonPart = trimmed.slice(5).trim();
+      if (!jsonPart || jsonPart === '[DONE]') continue;
+      try {
+        const ev = JSON.parse(jsonPart);
+        if (ev?.type === 'content_block_delta' && ev?.delta?.text) {
+          acc += String(ev.delta.text);
+          const cleaned = cleanProse(acc);
+          if (cleaned) onChunk(cleaned);
+        }
+      } catch {
+        // ignore partial chunk
+      }
+    }
+  }
+  return cleanProse(acc);
+}
+
+async function callDirectProvider(
+  config: LlmConfig,
+  messages: ChatMessage[],
+  maxTokens: number,
+  stream: boolean,
+  onChunk: (fullText: string) => void,
+  signal?: AbortSignal,
+): Promise<string> {
+  if (config.provider === 'gemini') {
+    return callDirectGemini(config, messages, maxTokens, stream, onChunk, signal);
+  }
+  if (config.provider === 'claude') {
+    return callDirectClaude(config, messages, maxTokens, stream, onChunk, signal);
+  }
+  return callDirectOpenAI(config, messages, maxTokens, stream, onChunk, signal);
+}
+
+export async function testLlmDirect(
+  config: LlmConfig,
+): Promise<{ ok: boolean; latencyMs?: number; reply?: string; error?: string }> {
+  if (config.offlineMode) {
+    return { ok: true, latencyMs: 0, reply: '当前已开启极速无 AI 模式（纯引擎离线运行）' };
+  }
+  const started = performance.now();
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 15000);
+  try {
+    const reply = await callDirectProvider(
+      config,
+      [{ role: 'user', content: '请只回复“道友安好”四个字。' }],
+      32,
+      false,
+      () => {},
+      controller.signal,
+    );
+    const latencyMs = Math.round(performance.now() - started);
+    return { ok: true, latencyMs, reply: reply || '连接成功' };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : String(err) };
+  } finally {
+    window.clearTimeout(timer);
+  }
 }
 
 export async function narrateTurn(req: NarrateRequest): Promise<{ text: string; usedFallback: boolean; error?: string }> {
@@ -104,63 +428,7 @@ export async function narrateTurn(req: NarrateRequest): Promise<{ text: string; 
   }
 
   const messages = buildNarratorMessages(req);
-
-  const runDirectOllama = async (): Promise<string> => {
-    const url = buildDirectOpenAIUrl(config.baseUrl);
-    const body: Record<string, unknown> = {
-      model: config.model,
-      messages,
-      temperature: Math.min(config.temperature, 0.85),
-      max_tokens: Math.min(config.maxTokens || 900, 1400),
-      stream: config.stream,
-      reasoning_effort: 'none',
-    };
-    const resp = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(config.apiKey ? { Authorization: `Bearer ${config.apiKey}` } : {}),
-      },
-      body: JSON.stringify(body),
-      signal,
-    });
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    if (!config.stream || !resp.body) {
-      const data = await resp.json();
-      const cleaned = cleanProse(String(data?.choices?.[0]?.message?.content || ''));
-      if (cleaned) onChunk(cleaned);
-      return cleaned;
-    }
-    const reader = resp.body.getReader();
-    const decoder = new TextDecoder('utf-8');
-    let buffer = '';
-    let acc = '';
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-      buffer = lines.pop() || '';
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed.startsWith('data:')) continue;
-        const jsonPart = trimmed.slice(5).trim();
-        if (!jsonPart || jsonPart === '[DONE]') continue;
-        try {
-          const ev = JSON.parse(jsonPart);
-          const delta = ev?.choices?.[0]?.delta?.content;
-          if (delta) {
-            acc += String(delta);
-            const cleaned = cleanProse(acc);
-            if (cleaned) onChunk(cleaned);
-          }
-        } catch {
-          // ignore partial chunk
-        }
-      }
-    }
-    return cleanProse(acc);
-  };
+  const mode = await detectStorageMode();
 
   const runViaProxy = async (): Promise<string> => {
     if (!config.stream) {
@@ -223,12 +491,15 @@ export async function narrateTurn(req: NarrateRequest): Promise<{ text: string; 
   };
 
   const runOnce = async (): Promise<string> => {
-    // 统一优先走服务端 SSE 代理（无 CORS 限制，支持手机/局域网访问与本机 Ollama 380ms 极速连通）；代理不可达时再尝试直连
+    // 纯静态托管（如 GitHub Pages）下直接由浏览器发起请求；有 Python 后端时优先走代理并在失败时降级直连
+    if (mode === 'local') {
+      return callDirectProvider(config, messages, config.maxTokens, config.stream, onChunk, signal);
+    }
     try {
       return await runViaProxy();
     } catch (proxyErr) {
-      if (signal?.aborted || !isLocalDirectCandidate(config)) throw proxyErr;
-      return await runDirectOllama();
+      if (signal?.aborted) throw proxyErr;
+      return callDirectProvider(config, messages, config.maxTokens, config.stream, onChunk, signal);
     }
   };
 

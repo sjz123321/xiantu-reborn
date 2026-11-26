@@ -73,6 +73,17 @@ export XIANTU_DEPLOY_PASSWORD=your_password
 python deploy.py
 ```
 
+### 5. GitHub Pages 纯静态部署（`remote` 分支 · 本地存档版）
+
+本仓库 `remote` 分支已完整适配 **GitHub Pages (`*.github.io`)** 纯静态部署，无需任何后端服务器：
+
+- **自动本地存档**：在纯静态环境下自动将存档保存在玩家浏览器本地的 **IndexedDB**（不可用时自动降级 `localStorage`），支持随时**导出 / 导入 JSON 存档文件**以备份或跨设备迁移；如果改用 Python 服务端部署，则会自动切回服务端 SQLite，两套环境无缝兼容。
+- **开箱即玩 + 浏览器直连 AI**：首次打开默认启用「极速无 AI 模式」，零配置即可畅玩全部引擎玩法；玩家也可在右上角「API 设置」中填写自己的 API Key（仅保存在当前浏览器本地，不上传任何服务器），直接流式调用 DeepSeek / OpenAI / Gemini / Claude / 本机 Ollama（需配置 `OLLAMA_ORIGINS=*`）。
+- **自动发布到 GitHub Pages**：
+  1. 将 `remote` 分支推送到你的 GitHub 仓库：`git push -u origin remote`
+  2. 在 GitHub 仓库打开 **Settings → Pages → Build and deployment → Source**，选择 **GitHub Actions**
+  3. 工作流 [deploy-pages.yml](.github/workflows/deploy-pages.yml) 会自动构建 `web/dist` 并发布至 `https://<你的用户名>.github.io/<仓库名>/`
+
 ## 目录结构
 
 ```text
